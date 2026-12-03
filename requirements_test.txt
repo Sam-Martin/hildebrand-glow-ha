@@ -1,4 +1,3 @@
-pytest
-pytest-cov
-aiohttp
-voluptuous
+# Real Home Assistant test harness (recorder, config entries, aioclient_mock, freezer).
+# Pinned so the tests run against a known Home Assistant release (2026.2.3).
+pytest-homeassistant-custom-component==0.13.316

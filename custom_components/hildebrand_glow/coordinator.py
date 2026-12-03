@@ -118,6 +118,13 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._store.async_save(self._cumulative)
             return new_cumulative
 
+    async def _recorder_caught_up(self) -> None:
+        """Wait until the recorder has written everything queued so far.
+        async_import_statistics only queues its rows, so without this a read straight
+        after an import (e.g. the first sync after the history backfill) can see only
+        part of it and pick up a stale total."""
+        await get_instance(self.hass).async_block_till_done()
+
     async def _recorded_sum_before(self, entity_id: str, when: datetime, period: str = "hour") -> float | None:
         """The statistics' running `sum` at the last `period` row before `when`,
         or None if there is none: the baseline a re-imported day continues from.
@@ -126,6 +133,7 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Look back a week first (the usual case), then much further: after a long
         # gap (HA switched off, or the API supplying nothing for weeks) a short window
         # finds nothing and the history would restart from 0, a large negative step.
+        await self._recorder_caught_up()
         for lookback in ((7, 400) if period == "hour" else (7,)):
             rows = await get_instance(self.hass).async_add_executor_job(
                 statistics_during_period, self.hass, when - timedelta(days=lookback), when, {entity_id}, period, None, {"sum"}
@@ -157,6 +165,7 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """How far Home Assistant's statistics sum is from the sensor's value
         (sum - state of the latest 5-minute row before `when`), or None if the
         compiler has not recorded this sensor yet."""
+        await self._recorder_caught_up()
         rows = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period, self.hass, when - timedelta(days=7), when, {entity_id}, "5minute", None, {"state", "sum"}
         )
@@ -298,6 +307,14 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._cumulative.get("_backfilled"):
                 return
 
+        # The first refresh (which starts this task) runs before the sensor platform has
+        # registered its entities. Check before fetching: the fetch can mean months of
+        # API calls, wasted if the import then has nowhere to go.
+        if any(self._entity_id_for(c) is None for c in CUMULATIVE_CLASSIFIERS):
+            _LOGGER.debug("Sensors not registered yet, deferring history backfill")
+            self._backfill_started = False  # retry on the next poll
+            return
+
         # Only the two consumption classifiers feed total_increasing
         # sensors and need this -- restricting to them (rather than every
         # discovered resource) avoids also walking the full history of
@@ -310,8 +327,10 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for classifier in CUMULATIVE_CLASSIFIERS:
                 entity_id = self._entity_id_for(classifier)
                 if entity_id is None:
+                    # (checked above too; an entity could be removed during the fetch)
                     _LOGGER.debug("No entity registered yet for %s, deferring backfill", classifier)
-                    return  # retry the whole backfill next poll, once entities exist
+                    self._backfill_started = False
+                    return
 
                 # History only: the sensor's own value is left to _sync_recent_days,
                 # which lines it up with Home Assistant's compiler. Setting it here
@@ -320,27 +339,18 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 baseline = 0.0
                 for reading in by_classifier.get(classifier, []):
                     baseline = self._import_hourly_statistics(entity_id, reading, baseline)
-                entry = {"cumulative": baseline}
-
-                # The normal state-based compiler may already have written
-                # stale values for today's hours so far (using whatever flat
-                # total the entity showed before this backfill raised its
-                # running total). Overwrite the whole of today-so-far with
-                # flat, zero-usage points at the corrected baseline, so the
-                # dashboard doesn't show a bogus dip/spike between the
-                # backfilled history and the currently-forming (not yet
-                # complete) day.
-                today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-                current_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-                hours_elapsed_today = int((current_hour - today_start).total_seconds() // 3600) + 1
-                gap_stats = [
-                    StatisticData(start=today_start + timedelta(hours=h), state=0.0, sum=entry["cumulative"])
-                    for h in range(hours_elapsed_today)
-                ]
-                async_import_statistics(self.hass, self._metadata_for(entity_id), gap_stats)
+                # The recent days' recorded start/end totals may no longer match the
+                # history just imported beneath them. Forget them so the resync below
+                # takes its baseline from the recorded history instead.
+                if by_classifier.get(classifier):
+                    self._cumulative.pop(f"{classifier}_days", None)
 
             self._cumulative["_backfilled"] = True
             await self._store.async_save(self._cumulative)
+            # Today's hours and the sensor value belong to _sync_recent_days. Make the
+            # next poll resync so the recent days and today line up with the history
+            # just imported (writing today here would race with, and clobber, a sync).
+            self._last_recent_check = None
             _LOGGER.info(
                 "Backfilled hourly statistics history: %s",
                 ", ".join(f"{c}={len(r)} day(s)" for c, r in by_classifier.items())
@@ -377,7 +387,13 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._last_recent_check = now
             for classifier in CUMULATIVE_CLASSIFIERS:
                 await self._sync_recent_days(classifier, recheck, merged_readings.get(classifier))
-                cumulative_readings[classifier] = (self._cumulative or {}).get(classifier, {}).get("cumulative")
+                value = (self._cumulative or {}).get(classifier, {}).get("cumulative")
+                # Never publish a negative total. Until the sensor is registered (the
+                # first refresh runs before it is) the sync above leaves the stored value
+                # alone, and an install hit by the old drift has a negative one stored.
+                # Home Assistant compiles a negative state, and the climb back from it
+                # would show as that much phantom usage.
+                cumulative_readings[classifier] = None if value is None else max(0.0, value)
 
             data: dict[str, Any] = {"readings": values, "cumulative_readings": cumulative_readings, "resources": self._resources, "costs": {}}
 
