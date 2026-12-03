@@ -223,12 +223,23 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._import_flat(entity_id, self._uk_day_start(today_uk), now.replace(minute=0, second=0, microsecond=0), running)
             for old in [d for d in days if d < window[0].isoformat()]:
                 del days[old]
-            old_value = self._cumulative.get(classifier, {}).get("cumulative")
-            if old_value is not None and end_before is not None:
+            # Move the sensor's value by what this sync actually added, exactly once.
+            # The hourly recheck re-imports days that are already in, so `running`
+            # often ends where the previous sync ended. Comparing against
+            # `end_before` (the 5-minute statistics sum, which async_import_statistics
+            # never rewrites) re-applied the same gap on every recheck, walking the
+            # sensor down (or up) by a constant amount each hour. Remember where the
+            # last sync ended and only apply the difference from that.
+            previous = self._cumulative.get(classifier, {})
+            old_value = previous.get("cumulative")
+            last_running = previous.get("last_running")
+            if old_value is not None and last_running is not None:
+                new_value = round(old_value + (running - last_running), 3)
+            elif old_value is not None and end_before is not None:
                 new_value = round(old_value + (running - end_before), 3)
             else:
                 new_value = running
-            self._cumulative[classifier] = {"day": max(days), "cumulative": new_value}
+            self._cumulative[classifier] = {"day": max(days), "cumulative": new_value, "last_running": round(running, 3)}
             await self._store.async_save(self._cumulative)
             _LOGGER.debug("%s: imported %s", classifier, ", ".join(imported))
 
