@@ -3,7 +3,7 @@ one-time history backfill."""
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -69,8 +69,9 @@ def test_update_reports_readings_and_costs(make):
     assert data["costs"]["gas"] == pytest.approx(20 * 0.07 + 0.3)
     assert data["costs"]["total"] == pytest.approx(3.0 + 1.7)
     assert data["costs"]["standing_charges_total"] == pytest.approx(0.8)
-    assert data["cumulative_readings"][ELEC] == pytest.approx(10.0)
-    assert data["cumulative_readings"][GAS] == pytest.approx(20.0)
+    # Imported into the hourly statistics straight away; the sensor itself reports
+    # 0 until Home Assistant's compiler has recorded it (see test_dashboard_accounting).
+    assert data["cumulative_readings"] == {ELEC: 0.0, GAS: 0.0}
 
 
 def test_update_keeps_last_good_reading_when_api_returns_none(make):
@@ -169,12 +170,14 @@ def test_backfill_imports_history_as_a_running_total(make):
     }
     run(coordinator._async_backfill_history())
 
-    assert coordinator._cumulative[ELEC]["cumulative"] == pytest.approx(30.0)
-    assert coordinator._cumulative[GAS]["cumulative"] == pytest.approx(4.0)
     assert coordinator._cumulative["_backfilled"] is True
     sums = [v for _, v in sorted(recorder.hourly[entity_id_for(ELEC)].items())]
     assert sums == sorted(sums), "hourly statistics sum must never decrease"
     assert sums[-1] == pytest.approx(30.0)
+    gas = [v for _, v in sorted(recorder.hourly[entity_id_for(GAS)].items())]
+    assert gas[-1] == pytest.approx(4.0)
+    # the sensors' values are left to _sync_recent_days
+    assert ELEC not in coordinator._cumulative and GAS not in coordinator._cumulative
 
 
 def test_backfill_runs_only_once(make):
@@ -191,7 +194,7 @@ def test_backfill_with_no_history_still_marks_done(make):
     api.history = {}
     run(coordinator._async_backfill_history())
     assert coordinator._cumulative["_backfilled"] is True
-    assert coordinator._cumulative[ELEC] == {"day": None, "cumulative": 0.0}
+    assert ELEC not in coordinator._cumulative
 
 
 @pytest.mark.xfail(strict=True, reason=(

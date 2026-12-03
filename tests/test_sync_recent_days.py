@@ -11,7 +11,7 @@ Home Assistant from the sensor's own state and are not touched by the import.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -64,6 +64,7 @@ def test_hourly_recheck_with_no_new_data_leaves_sensor_unchanged(setup):
     coordinator, recorder, _ = setup(days, five_minute_sum=4.55)
 
     _sync(coordinator)
+    _sync(coordinator)  # the first sync reports 0 until the compiler has seen the sensor
     after_first = _cumulative(coordinator)
 
     for _ in range(12):  # twelve hourly rechecks, nothing new from the API
@@ -108,16 +109,18 @@ def test_first_import_starts_from_recorder_total_when_no_history(setup):
 
     _sync(coordinator)
 
-    # No prior statistics at all: the running total is just the one day.
-    assert _cumulative(coordinator) == pytest.approx(5.0)
+    # No prior statistics at all: the imported running total is just the one day,
+    # and the sensor waits at 0 until the compiler has recorded it.
     hourly_sums = [v for _, v in sorted(recorder.hourly["sensor.smart_meter_electricity_consumption"].items())]
+    assert hourly_sums[-1] == pytest.approx(5.0)
+    assert _cumulative(coordinator) == 0.0
     assert hourly_sums == sorted(hourly_sums), "hourly statistics sum must never decrease"
 
 
-def test_upgrade_from_store_without_last_running_settles_after_one_sync(setup):
-    """An install that ran the old code has a stored cumulative but no
-    last_running. The first sync after upgrading may apply one correction;
-    after that, rechecks must leave the value alone."""
+def test_upgrade_from_previous_version_store_settles_after_one_sync(setup):
+    """An install that ran the old code has a stored cumulative from it. The
+    first sync after upgrading may apply one correction; after that, rechecks
+    must leave the value alone."""
     today = _today()
     days = {today - timedelta(days=n): 19.455 for n in (3, 2, 1)}
     coordinator, _, _ = setup(days, five_minute_sum=4.55)
@@ -140,6 +143,7 @@ def test_missing_day_is_held_flat_then_filled_in_without_double_counting(setup):
     coordinator, recorder, api = setup(days, five_minute_sum=0.0)
 
     _sync(coordinator)
+    _sync(coordinator)  # the first sync reports 0 until the compiler has seen the sensor
     before = _cumulative(coordinator)
     sums = [v for _, v in sorted(recorder.hourly["sensor.smart_meter_electricity_consumption"].items())]
     assert sums == sorted(sums)

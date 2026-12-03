@@ -19,13 +19,44 @@ def entity_id_for(classifier: str) -> str:
 
 
 class FakeRecorder:
-    """Imports rewrite hourly statistics; the 5-minute sum is whatever the
-    test says Home Assistant's own compiler has reached (imports never touch it)."""
+    """Models the two statistics tables the coordinator interacts with.
 
-    def __init__(self, five_minute_sum: float | None = None):
+    * Hourly (long-term) rows: written by async_import_statistics.
+    * 5-minute (short-term) rows: written only by Home Assistant's own
+      compiler from the sensor's state (see `compile`), never by imports.
+
+    `compile` follows Home Assistant's rules for a total_increasing sensor:
+    the first state starts the sum at 0; a rise adds the difference; a drop
+    is a meter reset, so the sum grows by the new state; negative states are
+    ignored (HA logs a warning and skips them).
+    """
+
+    def __init__(self, five_minute_sum: float | None = None, five_minute_state: float | None = None):
         self.hourly: dict[str, dict[datetime, float]] = {}
-        self.five_minute_sum = five_minute_sum
         self.imports: list[tuple[str, list[dict]]] = []
+        self.short_term: dict[str, list[dict]] = {}
+        self._fixed_short_term = None
+        if five_minute_sum is not None:
+            state = five_minute_sum if five_minute_state is None else five_minute_state
+            self._fixed_short_term = {"sum": five_minute_sum, "state": state}
+
+    def compile(self, entity_id: str, state: float | None) -> None:
+        rows = self.short_term.setdefault(entity_id, [])
+        if state is None or state < 0:
+            return
+        if not rows:
+            rows.append({"state": state, "sum": 0.0})
+            return
+        last = rows[-1]
+        if state >= last["state"]:
+            new_sum = last["sum"] + (state - last["state"])
+        else:
+            new_sum = last["sum"] + state
+        rows.append({"state": state, "sum": round(new_sum, 6)})
+
+    def compiled_sum(self, entity_id: str) -> float | None:
+        rows = self.short_term.get(entity_id)
+        return rows[-1]["sum"] if rows else None
 
     def async_import_statistics(self, hass, metadata, stats):
         rows = list(stats)
@@ -37,9 +68,12 @@ class FakeRecorder:
     def statistics_during_period(self, hass, start, end, ids, period, units, types):
         (entity_id,) = ids
         if period == "5minute":
-            if self.five_minute_sum is None:
-                return {}
-            return {entity_id: [{"sum": self.five_minute_sum}]}
+            rows = self.short_term.get(entity_id)
+            if rows:
+                return {entity_id: [dict(r) for r in rows]}
+            if self._fixed_short_term is not None:
+                return {entity_id: [dict(self._fixed_short_term)]}
+            return {}
         table = self.hourly.get(entity_id, {})
         rows = [{"start": s, "sum": v} for s, v in sorted(table.items()) if start <= s < end]
         return {entity_id: rows}
