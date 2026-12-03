@@ -17,58 +17,9 @@ import pytest
 
 from custom_components.hildebrand_glow import coordinator as coord_mod
 from custom_components.hildebrand_glow.api import UK_TZ, DailyReading
+from fakes import FakeApi, FakeRecorder, FakeRegistry
 
 CLASSIFIER = "electricity.consumption"
-ENTITY_ID = "sensor.smart_meter_electricity_consumption"
-
-
-class FakeRecorder:
-    def __init__(self, five_minute_sum: float | None):
-        self.hourly: dict[datetime, float] = {}
-        self.five_minute_sum = five_minute_sum
-
-    # --- replacements for the functions coordinator.py imports ---
-    def async_import_statistics(self, hass, metadata, stats):
-        for row in stats:
-            self.hourly[row["start"]] = row["sum"]
-
-    def statistics_during_period(self, hass, start, end, ids, period, units, types):
-        if period == "5minute":
-            if self.five_minute_sum is None:
-                return {}
-            return {ENTITY_ID: [{"sum": self.five_minute_sum}]}
-        rows = [{"start": s, "sum": v} for s, v in sorted(self.hourly.items()) if start <= s < end]
-        return {ENTITY_ID: rows}
-
-    def get_instance(self, hass):
-        recorder = self
-
-        class _Instance:
-            async def async_add_executor_job(self, func, *args):
-                return func(*args)
-
-        return _Instance()
-
-
-class FakeRegistry:
-    def async_get_entity_id(self, domain, platform, unique_id):
-        return ENTITY_ID
-
-
-class FakeApi:
-    """Serves one DailyReading per completed UK day; `days` maps date -> kWh."""
-
-    def __init__(self, days: dict):
-        self.days = days
-
-    async def get_day_reading(self, resource_id, day):
-        kwh = self.days.get(day)
-        if kwh is None:
-            return None
-        start = datetime(day.year, day.month, day.day, tzinfo=UK_TZ).astimezone(timezone.utc)
-        per_slot = kwh / 48
-        intervals = [(start + timedelta(minutes=30 * i), per_slot) for i in range(48)]
-        return DailyReading(day=day.isoformat(), value=kwh, intervals=intervals)
 
 
 @pytest.fixture
@@ -79,7 +30,8 @@ def setup(monkeypatch):
         monkeypatch.setattr(coord_mod, "statistics_during_period", recorder.statistics_during_period)
         monkeypatch.setattr(coord_mod, "get_instance", recorder.get_instance)
         monkeypatch.setattr(coord_mod.er, "async_get", lambda hass: FakeRegistry())
-        api = FakeApi(days)
+        api = FakeApi({CLASSIFIER: "res1"})
+        api.days[CLASSIFIER] = days
         coordinator = coord_mod.GlowmarktDataUpdateCoordinator(
             hass=object(), api_client=api, tariff_config={}, entry_id="entry1"
         )
@@ -140,7 +92,7 @@ def test_new_day_moves_sensor_by_exactly_that_days_usage(setup):
     _sync(coordinator)  # a recheck in between changes nothing
     before = _cumulative(coordinator)
 
-    api.days[yesterday] = 7.25  # yesterday's data arrives
+    api.days[CLASSIFIER][yesterday] = 7.25  # yesterday's data arrives
     _sync(coordinator, recheck=False, latest=DailyReading(day=yesterday.isoformat(), value=7.25, intervals=[]))
 
     assert _cumulative(coordinator) == pytest.approx(before + 7.25)
@@ -158,7 +110,7 @@ def test_first_import_starts_from_recorder_total_when_no_history(setup):
 
     # No prior statistics at all: the running total is just the one day.
     assert _cumulative(coordinator) == pytest.approx(5.0)
-    hourly_sums = [v for _, v in sorted(recorder.hourly.items())]
+    hourly_sums = [v for _, v in sorted(recorder.hourly["sensor.smart_meter_electricity_consumption"].items())]
     assert hourly_sums == sorted(hourly_sums), "hourly statistics sum must never decrease"
 
 
@@ -177,3 +129,41 @@ def test_upgrade_from_store_without_last_running_settles_after_one_sync(setup):
         _sync(coordinator)
 
     assert _cumulative(coordinator) == pytest.approx(settled)
+
+
+def test_missing_day_is_held_flat_then_filled_in_without_double_counting(setup):
+    """A gap (e.g. a day Glowmarkt hasn't processed, or a 'Server disconnected')
+    is held flat; when it arrives later the total rises by exactly that day."""
+    today = _today()
+    gap = today - timedelta(days=2)
+    days = {today - timedelta(days=3): 10.0, today - timedelta(days=1): 10.0}
+    coordinator, recorder, api = setup(days, five_minute_sum=0.0)
+
+    _sync(coordinator)
+    before = _cumulative(coordinator)
+    sums = [v for _, v in sorted(recorder.hourly["sensor.smart_meter_electricity_consumption"].items())]
+    assert sums == sorted(sums)
+
+    api.days[CLASSIFIER][gap] = 6.0
+    _sync(coordinator)
+    assert _cumulative(coordinator) == pytest.approx(before + 6.0)
+    _sync(coordinator)
+    assert _cumulative(coordinator) == pytest.approx(before + 6.0)
+
+
+def test_days_before_the_window_with_no_data_are_skipped(setup):
+    today = _today()
+    days = {today - timedelta(days=1): 3.0}  # nothing for the 13 days before
+    coordinator, _, _ = setup(days, five_minute_sum=None)
+    _sync(coordinator)
+    assert list(coordinator._cumulative[f"{CLASSIFIER}_days"]) == [(today - timedelta(days=1)).isoformat()]
+
+
+def test_bookkeeping_for_days_older_than_the_window_is_pruned(setup):
+    today = _today()
+    days = {today - timedelta(days=1): 3.0}
+    coordinator, _, _ = setup(days, five_minute_sum=None)
+    stale = (today - timedelta(days=40)).isoformat()
+    coordinator._cumulative = {f"{CLASSIFIER}_days": {stale: {"start": 0.0, "end": 1.0}}}
+    _sync(coordinator)
+    assert stale not in coordinator._cumulative[f"{CLASSIFIER}_days"]
