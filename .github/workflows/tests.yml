@@ -13,4 +13,4 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements_test.txt
-      - run: pytest --cov=custom_components/hildebrand_glow --cov-report=term-missing --cov-fail-under=60
+      - run: pytest -n auto --cov=custom_components/hildebrand_glow --cov-report=term-missing --cov-fail-under=60
