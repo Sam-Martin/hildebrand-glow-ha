@@ -1,0 +1,20 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    env:
+      # Python 3.12+ sys.monitoring: measures coverage without tracing all of Home
+      # Assistant's code too, which otherwise doubles the run time
+      COVERAGE_CORE: sysmon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements_test.txt
+      - run: pytest -n auto --cov=custom_components/hildebrand_glow --cov-report=term-missing --cov-fail-under=60
