@@ -7,8 +7,9 @@ from typing import Any
 from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import async_import_statistics, statistics_during_period
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .api import UK_TZ, DailyReading, GlowmarktApiClient, GlowmarktApiError, GlowmarktAuthError
@@ -44,6 +45,29 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cumulative_lock = asyncio.Lock()
         self._backfill_started = False
         self._last_recent_check: datetime | None = None
+        self._unsub_started: CALLBACK_TYPE | None = None
+
+    async def _async_load_cumulative(self) -> None:
+        async with self._cumulative_lock:
+            if self._cumulative is None:
+                self._cumulative = await self._store.async_load() or {}
+
+    def _defer_until_started(self) -> None:
+        """Refresh again (with the full sync) as soon as Home Assistant has started."""
+        if self._unsub_started is not None:
+            return
+
+        async def _started(_hass: HomeAssistant) -> None:
+            self._unsub_started = None
+            await self.async_request_refresh()
+
+        self._unsub_started = async_at_started(self.hass, _started)
+
+    async def async_shutdown(self) -> None:
+        if self._unsub_started is not None:
+            self._unsub_started()
+            self._unsub_started = None
+        await super().async_shutdown()
 
     def _entity_id_for(self, classifier: str) -> str | None:
         registry = er.async_get(self.hass)
@@ -361,7 +385,18 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not self._resources:
                 self._resources = await self.api_client.discover_resources()
 
-            if not self._backfill_started:
+            # While Home Assistant is starting, the recorder does not work through its
+            # queue until startup has finished, and startup waits for this entry's
+            # setup. Anything here that waits on the recorder (the recent-days sync
+            # reads the statistics back) would deadlock until bootstrap times out.
+            # So while starting, only fetch the latest readings and publish the
+            # stored running totals (the values the sensors already showed, so nothing
+            # drops or jumps), and do the backfill and the sync once HA has started.
+            starting = self.hass.state is not CoreState.running
+            if starting:
+                self._defer_until_started()
+
+            if not self._backfill_started and not starting:
                 self._backfill_started = True
                 self.hass.async_create_task(self._async_backfill_history(), name=f"{DOMAIN} history backfill")
 
@@ -381,12 +416,16 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             values = {k: (r.value if r is not None else None) for k, r in merged_readings.items()}
             cumulative_readings: dict[str, float | None] = {}
-            now = datetime.now(timezone.utc)
-            recheck = self._last_recent_check is None or (now - self._last_recent_check) > timedelta(hours=1)
-            if recheck:
-                self._last_recent_check = now
+            if starting:
+                await self._async_load_cumulative()
+            else:
+                now = datetime.now(timezone.utc)
+                recheck = self._last_recent_check is None or (now - self._last_recent_check) > timedelta(hours=1)
+                if recheck:
+                    self._last_recent_check = now
             for classifier in CUMULATIVE_CLASSIFIERS:
-                await self._sync_recent_days(classifier, recheck, merged_readings.get(classifier))
+                if not starting:
+                    await self._sync_recent_days(classifier, recheck, merged_readings.get(classifier))
                 value = (self._cumulative or {}).get(classifier, {}).get("cumulative")
                 # Never publish a negative total. Until the sensor is registered (the
                 # first refresh runs before it is) the sync above leaves the stored value
