@@ -12,8 +12,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from homeassistant.components.recorder.statistics import async_import_statistics
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState
 
 from conftest import ELEC, ELEC_ENTITY, ENTRY_ID, UK_TZ, ago, reading
+from custom_components.hildebrand_glow.coordinator import GlowmarktDataUpdateCoordinator
 
 STORE_KEY = f"hildebrand_glow_{ENTRY_ID}_cumulative"
 
@@ -178,3 +182,47 @@ async def test_only_days_with_data_are_tracked_and_old_ones_are_pruned(energy, h
     await energy.setup()
     await energy.ticks(1)
     assert list(energy.coordinator._cumulative[f"{ELEC}_days"]) == [ago(1).isoformat()]
+
+
+async def test_restart_does_not_wait_on_the_recorder_and_stays_lined_up(energy):
+    """The reported startup bug: while HA is starting, the recorder does not work through
+    its queue until startup is over, and startup waits for this entry's setup. Waiting on
+    the recorder in the first refresh deadlocked until the bootstrap timeout cancelled the
+    setup. Setup must finish without touching the recorder, keep the sensor's last value,
+    and do the sync once HA has started."""
+    energy.api.days[ELEC] = {ago(n): 10.0 for n in (3, 2)}
+    await energy.setup()
+    await energy.ticks(6)
+    before = energy.value()
+    assert before == pytest.approx(20.0)
+
+    # restart: unload, then set up again while HA is starting
+    assert await energy.hass.config_entries.async_unload(energy.entry.entry_id)
+    await energy.hass.async_block_till_done()
+    energy.api.days[ELEC][ago(1)] = 4.0  # a new day arrived while HA was down
+    energy.api.calls.clear()
+    energy.hass.set_state(CoreState.starting)
+
+    async def recorder_unavailable(self):
+        raise AssertionError("waited on the recorder during startup")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(GlowmarktDataUpdateCoordinator, "_recorder_caught_up", recorder_unavailable)
+        assert await energy.hass.config_entries.async_setup(energy.entry.entry_id)
+        await energy.hass.async_block_till_done()
+        assert energy.entry.state is ConfigEntryState.LOADED
+        assert energy.value() == pytest.approx(before), "the last value is kept while starting"
+        assert not any(c.startswith("day ") or c == "history" for c in energy.api.calls)
+
+    # HA finishes starting a little later (time passes, as it does in a real startup;
+    # with the clock frozen the startup state and the synced one would share a timestamp)
+    # and the deferred refresh syncs the new day, counted once
+    energy.freezer.tick(timedelta(minutes=1))
+    energy.hass.set_state(CoreState.running)
+    energy.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await energy.hass.async_block_till_done(wait_background_tasks=True)
+    await energy.compile()
+    assert energy.value() == pytest.approx(24.0)
+    values = await energy.ticks(6)
+    assert values == [pytest.approx(24.0)] * 6
+    await energy.assert_lined_up()
